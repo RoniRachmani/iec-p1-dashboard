@@ -1,4 +1,4 @@
-# IEC Kaifa P1 dashboard
+# IEC P1 Dashboard
 
 A local, live electricity dashboard for Israel Electric Corporation (IEC) **Kaifa** smart meters, read through the **P1 port** (DSMR 5.0) with a USB cable.
 
@@ -49,8 +49,8 @@ The port sends **115200 8N1, inverted**, one telegram per second, with Israeli t
 ## Quick start
 
 ```sh
-git clone https://github.com/RoniRachmani/iec-kaifa-p1-dashboard.git
-cd iec-kaifa-p1-dashboard
+git clone https://github.com/RoniRachmani/iec-p1-dashboard.git
+cd iec-p1-dashboard
 python3 server.py
 ```
 
@@ -118,7 +118,7 @@ Logging pauses while the Mac sleeps. See [`docs/esp32-reader.md`](docs/esp32-rea
 mkdir -p ~/.config/systemd/user
 cat > ~/.config/systemd/user/iec-kaifa-p1-dashboard.service <<EOF
 [Unit]
-Description=IEC Kaifa P1 dashboard
+Description=IEC P1 Dashboard
 
 [Service]
 ExecStart=$(command -v python3) -I $PWD/server.py
@@ -141,7 +141,7 @@ The log is in `journalctl --user -u iec-kaifa-p1-dashboard`.
 - **On your network** (`--host 0.0.0.0`), anyone on that network can see your usage, which shows when you're home, and can change prices. Use it only on a network you trust.
 - **Other websites can't use it.** The server only answers requests addressed to this machine (an IP address, `localhost`, its own name or an `--allow-host` name), which blocks DNS-rebinding pages. Price changes must be JSON from the dashboard's own origin, so pages open in your browser can't change them.
 
-To report a vulnerability, use GitHub's [private vulnerability reporting](https://github.com/RoniRachmani/iec-kaifa-p1-dashboard/security/advisories/new) rather than a public issue.
+To report a vulnerability, use GitHub's [private vulnerability reporting](https://github.com/RoniRachmani/iec-p1-dashboard/security/advisories/new) rather than a public issue.
 
 ## Prices and plans
 
