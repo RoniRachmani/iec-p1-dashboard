@@ -184,7 +184,7 @@ Holidays count as Saturday and their eves as Friday.
 
 **Expected register mapping:** T3 is off-peak (observed on Sat 01:20, an autumn off-peak time) and T1 is peak. This is unconfirmed until a Sun–Thu 17:00 switch is logged.
 
-**Supplier plan comparison:** the dashboard card "Supplier plans" (API: `/api/plans?days=28`) applies each offer in `tariffs/plans.json` to the logged usage. See the [July 2026 supplier plans](supplier-plans-2026-07.md) for the offers and their source.
+**Supplier plan comparison:** the dashboard card "Supplier plans" (API: `/api/plans?days=28`, or `POST /api/plans/csv` for an IEC CSV export) applies each offer in `tariffs/plans.json` to the logged or imported usage. See the [December 2026 supplier plans](supplier-plans-2026-12.md) for the current offers and their source.
 
 - Energy comes from import-register deltas between consecutive rows. Gaps longer than 120 s are skipped.
 - The savings are projected to a month.

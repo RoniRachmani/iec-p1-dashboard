@@ -88,7 +88,7 @@ A log from before this check existed is claimed by the first meter whose counter
 - [Meter and P1 port](docs/meter.md) covers meter readings, the P1 protocol, IEC tariffs, and the official references.
 - [ESP32 board notes](docs/esp32-board.md) cover the board on hand, with close-ups, pin labels, and firmware details.
 - [Standalone ESP32 reader](docs/esp32-reader.md) covers parts and wiring for an always-on reader.
-- [July 2026 supplier plans](docs/supplier-plans-2026-07.md) records the electricity offers used by the dashboard.
+- [December 2026 supplier plans](docs/supplier-plans-2026-12.md) records the electricity offers used by the dashboard (superseding the [July 2026 snapshot](docs/supplier-plans-2026-07.md)).
 - [IEC personal area and TOU calculator](docs/iec-portal.md) covers IEC's remote-reading consumption API, its online TOU calculator, their caveats, and how to cross-check or import data locally.
 
 ## Run in the background
@@ -148,7 +148,7 @@ To report a vulnerability, use GitHub's [private vulnerability reporting](https:
 - **Prices:** set per tariff counter with the **Price** button. They are saved to `config.json`. The button offers presets for the IEC flat rate and this season's IEC time-of-use prices.
 - **Cost covers electricity used only.** IEC's fixed monthly charge and the capacity charge are not included.
 - The supplier comparison card reads [`tariffs/plans.json`](tariffs/plans.json). Changes take effect without a restart.
-- **Dates:** IEC prices are from 1 July 2026 and supplier plans from 15 July 2026. Check current rates.
+- **Dates:** IEC prices are from 1 July 2026 and supplier plans from Oct–Dec 2026. Check current rates.
 
 ## API
 
@@ -159,6 +159,7 @@ To report a vulnerability, use GitHub's [private vulnerability reporting](https:
 | `GET /api/history?seconds=N` | Bucketed average and peak power, for 10 min to 31 days |
 | `GET /api/hourly?date=YYYY-MM-DD` | kWh per local hour per tariff counter (23- and 25-hour days handled) |
 | `GET /api/plans?days=N` | Supplier plan savings projected from logged usage, for 1–366 days |
+| `POST /api/plans/csv` | Supplier plan savings evaluated from an uploaded IEC smart-meter CSV (`text/csv`, up to 10 MB) |
 | `GET /api/meta` | Raw telegram, age of the last reading, link and error counts, logger stats (including the log's meter ID and any other meter connected) |
 | `GET` / `POST /api/config` | Prices and currency. `POST` needs `Content-Type: application/json` |
 

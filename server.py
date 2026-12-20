@@ -10,7 +10,9 @@ dashboard at http://127.0.0.1:8765
     python3 server.py --host 0.0.0.0      # also reachable from your phone on the LAN
 """
 import argparse
+import csv
 import glob
+import io
 import ipaddress
 import json
 import math
@@ -38,15 +40,237 @@ RECENT_S = 900  # seconds of 1-second points kept in memory
 MAX_GAP = 120   # longer gaps between rows are left out of plan comparisons
 
 
-def in_window(sunday_day, hour, plan):
+# Israeli statutory holidays and holiday eves (Passover, Independence Day, Shavuot,
+# Rosh Hashanah, Yom Kippur, Sukkot, Simchat Torah) for plans that exclude holidays.
+IL_HOLIDAYS = frozenset({
+    # 2025
+    "2025-04-12", "2025-04-13", "2025-04-18", "2025-04-19",
+    "2025-04-30", "2025-05-01", "2025-06-01", "2025-06-02",
+    "2025-09-22", "2025-09-23", "2025-09-24", "2025-10-01", "2025-10-02",
+    "2025-10-06", "2025-10-07", "2025-10-13", "2025-10-14",
+    # 2026
+    "2026-04-01", "2026-04-02", "2026-04-07", "2026-04-08",
+    "2026-04-21", "2026-04-22", "2026-05-21", "2026-05-22",
+    "2026-09-11", "2026-09-12", "2026-09-13", "2026-09-20", "2026-09-21",
+    "2026-09-25", "2026-09-26", "2026-10-02", "2026-10-03",
+    # 2027
+    "2027-04-21", "2027-04-22", "2027-04-27", "2027-04-28",
+    "2027-05-11", "2027-05-12", "2027-06-10", "2027-06-11",
+    "2027-10-01", "2027-10-02", "2027-10-03", "2027-10-10", "2027-10-11",
+    "2027-10-15", "2027-10-16", "2027-10-22", "2027-10-23",
+    # 2028
+    "2028-04-10", "2028-04-11", "2028-04-16", "2028-04-17",
+    "2028-05-01", "2028-05-02", "2028-05-30", "2028-05-31",
+    "2028-09-20", "2028-09-21", "2028-09-22", "2028-09-29", "2028-09-30",
+    "2028-10-04", "2028-10-05", "2028-10-11", "2028-10-12",
+})
+
+
+def in_window(sunday_day, hour, plan, day=None):
     """Is this moment inside a supplier plan's discount window? No window = all hours.
-    A window that crosses midnight (23-07) belongs to the night it starts on."""
+    Supports:
+    - no 'days'/'from'/'windows': all hours, every day
+    - 'days' without 'from': all hours on those days (0 = Sunday ... 6 = Saturday)
+    - 'from'/'to'/'days': daily window; 'to' < 'from' crosses midnight and belongs to the night
+      it starts on (unless 'calendar_day': true, which checks the hour's own calendar day)
+    - 'windows': list of sub-windows (ORed together), e.g. Fri 12:00 to Sat 18:00
+    - 'exclude_holidays': true skips Israeli statutory holidays and holiday eves when 'day' is given."""
+    if plan.get("exclude_holidays") and day and day in IL_HOLIDAYS:
+        return False
+    if "windows" in plan:
+        return any(in_window(sunday_day, hour, w) for w in plan["windows"])
     if "from" not in plan:
-        return True
+        return "days" not in plan or sunday_day in plan["days"]
     a, b, days = plan["from"], plan["to"], plan["days"]
     if a < b:
         return sunday_day in days and a <= hour < b
+    if plan.get("calendar_day"):
+        return sunday_day in days and (hour >= a or hour < b)
     return (hour >= a and sunday_day in days) or (hour < b and (sunday_day - 1) % 7 in days)
+
+
+def evaluate_plans(rows, prices):
+    """Evaluate all plans in PLANS_FILE against hourly rows:
+    each row is (hour_ts, day_iso, dow, hour, d1, d2, d3, secs)."""
+    try:
+        with open(PLANS_FILE, encoding="utf-8") as fh:
+            spec = json.load(fh)
+    except (OSError, ValueError) as err:
+        return {"error": f"tariffs/plans.json: {err}"}
+    plans = spec["plans"]
+    covered = kwh = cost = 0.0
+    in_cost = [0.0] * len(plans)
+    in_kwh = [0.0] * len(plans)
+    first = last = None
+    dow_seen = set()
+    days_seen_dates = set()
+    for hts, day, sd, hour, d1, d2, d3, secs in rows:
+        d = (d1, d2, d3)
+        e, c = sum(d), sum(d[k] * prices[k] for k in range(3))
+        covered += secs; kwh += e; cost += c
+        first = first or hts; last = hts
+        dow_seen.add(sd)
+        if day:
+            days_seen_dates.add(day)
+        for i, p in enumerate(plans):
+            if in_window(sd, hour, p, day=day):
+                in_cost[i] += c; in_kwh[i] += e
+    month = 30.44 * 86400
+    cost_per_month = cost / covered * month if covered else None
+    out = []
+    for i, p in enumerate(plans):
+        disc = plan_discount(p, cost_per_month)
+        gross_save = in_cost[i] * disc / 100
+        fee_monthly = float(p.get("fee_monthly", 0) or 0)
+        fee = fee_monthly * covered / month if covered else 0.0
+        if p.get("cashback"):
+            cap = p.get("cap_monthly")
+            cb_mo = (gross_save / covered * month) if covered else None
+            if cb_mo is not None and cap is not None:
+                cb_mo = min(cb_mo, float(cap))
+            save = -fee
+            per_month = -fee_monthly if covered else None
+            eff = save / cost * 100 if cost else None
+            out.append({**p,
+                        "discount": disc,
+                        "share": in_kwh[i] / kwh if kwh else None,
+                        "saved": save,
+                        "per_month": per_month,
+                        "cashback_per_month": cb_mo,
+                        "effective": eff})
+        else:
+            save = gross_save - fee
+            per_month = (gross_save / covered * month - fee_monthly) if covered else None
+            out.append({**p,
+                        "discount": disc,
+                        "share": in_kwh[i] / kwh if kwh else None,
+                        "saved": save,
+                        "per_month": per_month,
+                        "effective": save / cost * 100 if cost else None})
+    out.sort(key=lambda r: (bool(r.get("cashback")), -(r["per_month"] or 0)))
+    return {
+        "source": spec.get("source"), "notes": spec.get("notes", []),
+        "covered_s": covered, "first": first, "last": last,
+        "days_seen": len(dow_seen), "days_total": len(days_seen_dates),
+        "kwh": kwh, "cost": cost,
+        "cost_per_month": cost_per_month,
+        "plans": out,
+    }
+
+
+def _parse_iec_date(text):
+    text = text.strip()
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d.%m.%Y", "%d-%m-%Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def _parse_iec_time(text):
+    text = text.strip()
+    m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", text)
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh, mm
+    return None
+
+
+def parse_iec_csv(raw_bytes):
+    """Parse an IEC smart-meter consumption CSV (v2024 3-col or v2025 6-col) into hourly rows
+    compatible with evaluate_plans(). Returns (rows, solar_detected)."""
+    text = None
+    for enc in ("utf-8-sig", "cp1255", "latin-1"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        raise ValueError("empty CSV")
+
+    reader = csv.reader(io.StringIO(text))
+    col_date = col_time = col_kwh = col_type = col_inj = None
+    for row in reader:
+        cells = [c.strip().strip('"') for c in row]
+        if any("תאריך" in c for c in cells) and any("מועד" in c or "שעה" in c for c in cells):
+            for idx, c in enumerate(cells):
+                if "תאריך" in c and col_date is None:
+                    col_date = idx
+                elif ("מועד" in c or "שעה" in c) and col_time is None:
+                    col_time = idx
+                elif "סוג מונה" in c and col_type is None:
+                    col_type = idx
+                elif "הזרמה" in c and col_inj is None:
+                    col_inj = idx
+                elif ("צריכה" in c or "קוט" in c) and col_kwh is None:
+                    col_kwh = idx
+            break
+    if col_date is None or col_time is None or col_kwh is None:
+        raise ValueError("could not find IEC CSV header (expected date, interval time, and kWh columns)")
+
+    samples = []
+    solar = False
+    for row in reader:
+        if len(row) <= max(col_date, col_time, col_kwh):
+            continue
+        if col_type is not None and len(row) > col_type:
+            mtype = row[col_type].strip()
+            if mtype and "צריכה" not in mtype:
+                continue
+        d = _parse_iec_date(row[col_date])
+        t = _parse_iec_time(row[col_time])
+        if d is None or t is None:
+            continue
+        raw_kwh = row[col_kwh].strip().replace(",", "")
+        if not raw_kwh:
+            continue
+        try:
+            val = float(raw_kwh)
+        except ValueError:
+            continue
+        if val < 0:
+            continue
+        if col_inj is not None and len(row) > col_inj:
+            raw_inj = row[col_inj].strip().replace(",", "")
+            try:
+                if raw_inj and float(raw_inj) > 0:
+                    solar = True
+            except ValueError:
+                pass
+        hh, mm = t
+        ts = datetime(d.year, d.month, d.day, hh, mm).timestamp()
+        samples.append((ts, d, hh, val))
+
+    if not samples:
+        raise ValueError("no consumption rows found in CSV")
+
+    # Infer interval length (15, 30, or 60 min) from the most common positive step.
+    samples.sort(key=lambda x: x[0])
+    step_counts = {}
+    for a, b in zip(samples, samples[1:]):
+        dt = int(round(b[0] - a[0]))
+        if dt in (900, 1800, 3600):
+            step_counts[dt] = step_counts.get(dt, 0) + 1
+    step_s = max(step_counts, key=step_counts.get) if step_counts else 900
+
+    buckets = {}
+    for ts, d, hh, val in samples:
+        key = (d.isoformat(), (d.weekday() + 1) % 7, hh)
+        if key not in buckets:
+            hts = datetime(d.year, d.month, d.day, hh, 0).timestamp()
+            buckets[key] = [hts, 0.0, 0.0]
+        buckets[key][1] += val
+        buckets[key][2] = min(3600.0, buckets[key][2] + step_s)
+
+    rows = [
+        (hts, day_iso, dow, hh, 0.0, 0.0, e, secs)
+        for (day_iso, dow, hh), (hts, e, secs) in sorted(buckets.items(), key=lambda kv: kv[1][0])
+    ]
+    return rows, solar
 
 
 def plan_discount(plan, monthly_cost):
@@ -441,52 +665,13 @@ class Store:
         }
 
     def plans(self, prices, days):
-        try:
-            with open(PLANS_FILE, encoding="utf-8") as fh:
-                spec = json.load(fh)
-        except (OSError, ValueError) as err:
-            return {"error": f"tariffs/plans.json: {err}"}
-        plans = spec["plans"]
-        covered = kwh = cost = 0.0
-        in_cost = [0.0] * len(plans)
-        in_kwh = [0.0] * len(plans)
-        first = last = None
-        dow_seen = set()
         con = self.connect()
         rows = con.execute(
-            "SELECT hour_ts, dow, hour, d1, d2, d3, secs FROM hours WHERE hour_ts >= ? AND secs > 0 "
+            "SELECT hour_ts, day, dow, hour, d1, d2, d3, secs FROM hours WHERE hour_ts >= ? AND secs > 0 "
             "ORDER BY hour_ts", (time.time() - days * 86400,)).fetchall()
         con.close()
         # Plan windows start and end on whole hours, so hourly sums are exact.
-        for hts, sd, hour, d1, d2, d3, secs in rows:
-            d = (d1, d2, d3)
-            e, c = sum(d), sum(d[k] * prices[k] for k in range(3))
-            covered += secs; kwh += e; cost += c
-            first = first or hts; last = hts
-            dow_seen.add(sd)
-            for i, p in enumerate(plans):
-                if in_window(sd, hour, p):
-                    in_cost[i] += c; in_kwh[i] += e
-        month = 30.44 * 86400
-        cost_per_month = cost / covered * month if covered else None
-        out = []
-        for i, p in enumerate(plans):
-            disc = plan_discount(p, cost_per_month)
-            save = in_cost[i] * disc / 100
-            out.append({**p,
-                        "discount": disc,
-                        "share": in_kwh[i] / kwh if kwh else None,
-                        "saved": save,
-                        "per_month": save / covered * month if covered else None,
-                        "effective": save / cost * 100 if cost else None})
-        out.sort(key=lambda r: -(r["per_month"] or 0))
-        return {
-            "source": spec.get("source"), "notes": spec.get("notes", []),
-            "covered_s": covered, "first": first, "last": last, "days_seen": len(dow_seen),
-            "kwh": kwh, "cost": cost,
-            "cost_per_month": cost_per_month,
-            "plans": out,
-        }
+        return evaluate_plans(rows, prices)
 
     def hourly(self, day: date):
         """kWh per local hour label (0-23) for one local day. A day can have 23 or 25 hours:
@@ -762,16 +947,35 @@ def make_handler(hub, store, config, allow_hosts=()):
         def do_POST(self):
             if self.refuse_foreign_host():
                 return
-            if urlparse(self.path).path != "/api/config":
+            path = urlparse(self.path).path
+            if path not in ("/api/config", "/api/plans/csv"):
                 return self.send_error(404)
-            # Browsers send a simple cross-site POST only as text/plain or a form, and always
-            # with an Origin header: requiring JSON and a same-origin Origin blocks other pages.
-            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            if ctype != "application/json":
-                return self.send_error(415, "Content-Type must be application/json")
             origin = self.headers.get("Origin")
             if origin is not None and urlparse(origin).netloc.lower() != (self.headers.get("Host") or "").lower():
                 return self.send_error(403, "cross-origin request refused")
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if path == "/api/plans/csv":
+                if ctype not in ("text/csv", "text/plain", "application/octet-stream"):
+                    return self.send_error(415, "Content-Type must be text/csv or text/plain")
+                try:
+                    n = int(self.headers.get("Content-Length", 0))
+                    if n <= 0 or n > 10 * 1024 * 1024:
+                        raise ValueError("CSV must be between 1 byte and 10 MB")
+                    rows, solar = parse_iec_csv(self.rfile.read(n))
+                    prices = config.get()["prices"]
+                    # IEC CSVs don't split by register; use the configured T3/flat rate.
+                    flat = prices[2] if len(prices) >= 3 else DEFAULT_CFG["prices"][0]
+                    res = evaluate_plans(rows, [flat, flat, flat])
+                    res["source_mode"] = "csv"
+                    res["solar"] = solar
+                    self.send_json(res)
+                except (ValueError, TypeError) as err:
+                    self.send_error(400, str(err))
+                return
+            # Browsers send a simple cross-site POST only as text/plain or a form, and always
+            # with an Origin header: requiring JSON and a same-origin Origin blocks other pages.
+            if ctype != "application/json":
+                return self.send_error(415, "Content-Type must be application/json")
             try:
                 n = int(self.headers.get("Content-Length", 0))
                 if n > 4096:

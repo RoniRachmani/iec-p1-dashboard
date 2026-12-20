@@ -231,6 +231,41 @@ class Windows(unittest.TestCase):
     def test_fixed_plan(self):
         self.assertTrue(in_window(6, 3, {"discount": 6.5}))
 
+    def test_days_only_plan(self):
+        weekdays = {"days": [0, 1, 2, 3, 4], "discount": 7.5}
+        self.assertTrue(in_window(0, 0, weekdays))        # Sun 00:00
+        self.assertTrue(in_window(4, 23, weekdays))       # Thu 23:00
+        self.assertFalse(in_window(5, 12, weekdays))      # Fri 12:00
+        self.assertFalse(in_window(6, 12, weekdays))      # Sat 12:00
+
+    def test_compound_weekend_window(self):
+        weekend = {"windows": [{"days": [5], "from": 12, "to": 24}, {"days": [6], "from": 0, "to": 18}]}
+        self.assertFalse(in_window(5, 11, weekend))       # Fri 11:00
+        self.assertTrue(in_window(5, 12, weekend))        # Fri 12:00
+        self.assertTrue(in_window(5, 23, weekend))        # Fri 23:00
+        self.assertTrue(in_window(6, 0, weekend))         # Sat 00:00
+        self.assertTrue(in_window(6, 17, weekend))        # Sat 17:00
+        self.assertFalse(in_window(6, 18, weekend))       # Sat 18:00
+        self.assertFalse(in_window(0, 10, weekend))       # Sun 10:00
+
+    def test_all_week_night_window(self):
+        all_nights = {"days": [0, 1, 2, 3, 4, 5, 6], "from": 23, "to": 7}
+        self.assertTrue(in_window(5, 23, all_nights))     # Fri 23:00
+        self.assertTrue(in_window(6, 3, all_nights))      # Sat 03:00
+        self.assertTrue(in_window(0, 3, all_nights))      # Sun 03:00
+        self.assertFalse(in_window(6, 12, all_nights))    # Sat 12:00
+
+    def test_calendar_day_night_window(self):
+        cal_night = {"days": [0, 1, 2, 3, 4], "from": 23, "to": 7, "calendar_day": True}
+        self.assertTrue(in_window(0, 3, cal_night))       # Sun 03:00 (own calendar day = Sun)
+        self.assertTrue(in_window(4, 23, cal_night))      # Thu 23:00
+        self.assertFalse(in_window(5, 3, cal_night))      # Fri 03:00 (own calendar day = Fri)
+
+    def test_exclude_holidays(self):
+        bezeq_day = {"days": [0, 1, 2, 3, 4], "from": 7, "to": 17, "exclude_holidays": True}
+        self.assertFalse(in_window(4, 10, bezeq_day, day="2026-04-02"))  # Passover Day 1 (Thu)
+        self.assertTrue(in_window(4, 10, bezeq_day, day="2026-04-09"))   # Normal Thursday
+
 
 class RecentBackfill(unittest.TestCase):
     def test_store_recent_returns_flagged_averages(self):
@@ -438,6 +473,29 @@ class Http(unittest.TestCase):
         self.assertIn("age", d)
         self.assertEqual(d["errors"], 0)
 
+    def test_post_plans_csv(self):
+        sample = (
+            "שם לקוח,דני\n"
+            "תאריך,מועד תחילת הפעימה,צריכה בקוט\"ש\n"
+            "01/11/2026,10:00,0.5\n"
+            "01/11/2026,10:15,0.5\n"
+            "01/11/2026,10:30,0.5\n"
+            "01/11/2026,10:45,0.5\n"
+        ).encode("utf-8")
+        code, body = self.status("/api/plans/csv", data=sample, method="POST",
+                                 headers={"Content-Type": "text/csv"})
+        self.assertEqual(code, 200)
+        d = json.loads(body)
+        self.assertEqual(d["source_mode"], "csv")
+        self.assertFalse(d["solar"])
+        self.assertAlmostEqual(d["kwh"], 2.0, places=4)
+        self.assertEqual(self.status("/api/plans/csv", data=b"bad", method="POST",
+                                     headers={"Content-Type": "text/csv"})[0], 400)
+        self.assertEqual(self.status("/api/plans/csv", data=sample, method="POST",
+                                     headers={"Content-Type": "application/json"})[0], 415)
+        self.assertEqual(self.status("/api/plans/csv", data=sample, method="POST",
+                                     headers={"Content-Type": "text/csv", "Origin": "https://evil.example"})[0], 403)
+
 
 def rec(ts, regs, p_in=1000.0, tariff=3):
     return {"ts": ts, "p_in": p_in, "p_out": 0.0, "v": 230.0, "a": 4.3, "tariff": tariff,
@@ -621,6 +679,43 @@ class Summary(unittest.TestCase):
         self.assertAlmostEqual(night["share"], 0.5, places=2)
         self.assertAlmostEqual(fixed["share"], 1.0, places=6)
 
+    def test_monthly_fee_reduces_net_savings(self):
+        from datetime import datetime
+        st = Store(self.path)
+        t0 = datetime(2026, 11, 1, 10, 0).timestamp()
+        for k in range(721):  # 2 hours at 1 kW -> ~730.56 kWh/month
+            st.add(rec(t0 + k * 10, [0.0, 0.0, k * 10 / 3600]))
+        with mock.patch.object(server.time, "time", return_value=t0 + 7300):
+            r = st.plans([0.6352, 0.6352, 0.6352], 28)
+        st.close()
+        bezeq = next(p for p in r["plans"] if p["supplier"] == "Bezeq Energy" and p["name"] == "Fixed")
+        pazgaz = next(p for p in r["plans"] if p["supplier"] == "Pazgas" and p["name"] == "Fixed")
+        cashback = next(p for p in r["plans"] if p.get("cashback"))
+        self.assertAlmostEqual(bezeq["per_month"] - pazgaz["per_month"], 2.9, places=4)
+        self.assertLess(pazgaz["effective"], bezeq["effective"])
+        self.assertIs(r["plans"][-1], cashback)           # pinned last outside bill-discount sort
+        self.assertAlmostEqual(cashback["per_month"], -2.9, places=4)
+        self.assertLessEqual(cashback["cashback_per_month"], 50.0)
+
+    def test_parse_iec_csv_v2025_with_solar(self):
+        sample = (
+            "קוד ומספר מונה,סוג מונה,תאריך,מועד תחילת הפעימה,צריכה/ייצור בקוט\"ש,הזרמה בקוט\"ש\n"
+            "12345,צריכה,02/04/2026,10:00,0.4,0\n"
+            "12345,צריכה,02/04/2026,10:15,0.6,0.2\n"
+            "12345,ייצור,02/04/2026,10:00,2.5,0\n"
+        ).encode("utf-8-sig")
+        rows, solar = server.parse_iec_csv(sample)
+        self.assertTrue(solar)
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0][6], 1.0, places=6)   # 0.4 + 0.6 (ייצור row skipped)
+        self.assertAlmostEqual(rows[0][7], 1800.0, places=1)
+        res = server.evaluate_plans(rows, [0.6352, 0.6352, 0.6352])
+        bezeq_day = next(p for p in res["plans"] if p["supplier"] == "Bezeq Energy" and p["name"] == "Smart day")
+        super_day = next(p for p in res["plans"] if p["supplier"].startswith("Super") and p["name"] == "Day")
+        # 2026-04-02 is Passover Day 1: Bezeq excludes holidays, Super Power does not
+        self.assertAlmostEqual(bezeq_day["share"], 0.0, places=6)
+        self.assertAlmostEqual(super_day["share"], 1.0, places=6)
+
     def test_tiered_plan_picks_discount_from_monthly_cost(self):
         from datetime import datetime
         st = Store(self.path)
@@ -628,7 +723,15 @@ class Summary(unittest.TestCase):
         t0 = datetime(2026, 11, 1, 10, 0).timestamp()
         for k in range(721):
             st.add(rec(t0 + k * 10, [0.0, 0.0, 0.3 * k * 10 / 3600]))
-        with mock.patch.object(server.time, "time", return_value=t0 + 7300):
+        tiered_file = os.path.join(self.tmp.name, "tiered.json")
+        with open(tiered_file, "w", encoding="utf-8") as fh:
+            json.dump({"plans": [{
+                "supplier": "Test", "name": "Small bill, big discount",
+                "tiers": [{"up_to": 149, "discount": 10}, {"up_to": 199, "discount": 8},
+                          {"up_to": 299, "discount": 6}, {"discount": 5}],
+            }]}, fh)
+        with mock.patch.object(server, "PLANS_FILE", tiered_file), \
+             mock.patch.object(server.time, "time", return_value=t0 + 7300):
             low = st.plans([0.6352, 0.6352, 0.6352], 28)
             mid = st.plans([0.8, 0.8, 0.8], 28)    # ~175 NIS/month (<=199 -> 8%)
             high = st.plans([2.0, 2.0, 2.0], 28)   # ~438 NIS/month (300+ -> 5%)

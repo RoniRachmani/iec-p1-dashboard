@@ -218,7 +218,12 @@ th { color: var(--text-secondary); font-weight: 500; }
   <section class="card" id="plans-card">
     <div class="card-head">
       <h2>Supplier plans: estimated saving per month</h2>
-      <button class="linkbtn" id="plans-more">Show all plans</button>
+      <div style="display:flex;gap:12px;align-items:center">
+        <input type="file" id="plans-csv-in" accept=".csv,text/csv" hidden>
+        <button class="linkbtn" id="plans-csv-btn">Import IEC CSV</button>
+        <button class="linkbtn" id="plans-csv-clear" hidden>Back to live log</button>
+        <button class="linkbtn" id="plans-more">Show all plans</button>
+      </div>
     </div>
     <div class="sub" id="plans-sub">Loading…</div>
     <div id="plans-notice"></div>
@@ -541,52 +546,96 @@ $('#cfg-save').addEventListener('click', async () => {
 // ---------- supplier plans
 const DAYN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const pad2 = h => String(h).padStart(2, '0') + ':00';
-const winText = p => p.from == null ? 'All hours, every day'
-  : `${pad2(p.from)}–${pad2(p.to)}, ${p.days.length === 5 && p.days.join() === '0,1,2,3,4' ? 'Sun–Thu' : p.days.map(d => DAYN[d]).join(', ')}`;
+const daysText = days => {
+  if (!days || (days.length === 7 && days.join() === '0,1,2,3,4,5,6')) return 'every day';
+  if (days.length === 5 && days.join() === '0,1,2,3,4') return 'Sun–Thu';
+  return days.map(d => DAYN[d]).join(', ');
+};
+const winText = p => {
+  if (p.window_label) return p.window_label;
+  if (p.from == null) return `All hours, ${daysText(p.days)}`;
+  return `${pad2(p.from)}–${pad2(p.to)}, ${daysText(p.days)}`;
+};
 const fmtDur = s => s < 3600 ? Math.round(s / 60) + ' min' : s < 172800 ? (s / 3600).toFixed(1) + ' h' : (s / 86400).toFixed(1) + ' days';
-let plansAll = false;
+let plansAll = false, plansCsv = null;
 try { plansAll = localStorage.getItem('p1.plansAll') === '1'; } catch {}
 function renderPlans() {
-  const d = S.plans; if (!d) return;
+  const d = plansCsv || S.plans; if (!d) return;
+  const isCsv = d.source_mode === 'csv';
+  $('#plans-csv-clear').hidden = !isCsv;
   $('#plans-more').textContent = plansAll ? 'Best plan per supplier' : 'Show all plans';
   if (d.error) { $('#plans-sub').textContent = 'Could not load plans: ' + d.error; return; }
-  if (!d.covered_s) { $('#plans-sub').textContent = 'No usage logged yet. Plug the cable in and let it run.'; $('#plans').innerHTML = ''; return; }
-  $('#plans-sub').textContent = `Based on ${fmtDur(d.covered_s)} of logged use (${d.kwh.toFixed(1)} kWh, last 28 days), projected to a month.` +
+  if (!d.covered_s) { $('#plans-sub').textContent = 'No usage logged yet. Plug the cable in and let it run, or import an IEC CSV.'; $('#plans').innerHTML = ''; return; }
+  const srcNote = isCsv ? `IEC CSV (${d.days_total || 0} days)` : 'last 28 days';
+  $('#plans-sub').textContent = `Based on ${fmtDur(d.covered_s)} of ${isCsv ? 'imported' : 'logged'} use (${d.kwh.toFixed(1)} kWh, ${srcNote}), projected to a month.` +
     (d.covered_s >= 86400 ? ` At your price that is about ${money(d.cost_per_month)} a month of energy.` : '');
-  const early = d.covered_s < 7 * 86400 || d.days_seen < 7;
-  $('#plans-notice').innerHTML = early ? `<div class="notice">Early estimate: needs at least a full week of logging, including Friday and Saturday, ` +
-    `before the ranking means much. ${d.days_seen} of 7 weekdays seen so far.</div>` : '';
+  const notices = [];
+  if (d.covered_s < 7 * 86400 || d.days_seen < 7) {
+    notices.push(`Early estimate: needs at least a full week of data, including Friday and Saturday, before the ranking means much. ${d.days_seen} of 7 weekdays seen so far.`);
+  }
+  if (d.solar) {
+    notices.push('Solar injection detected in CSV: some suppliers (e.g. Hot Energy) exclude solar meters.');
+  }
+  $('#plans-notice').innerHTML = notices.map(n => `<div class="notice">${n}</div>`).join('');
   let rows = d.plans;
   if (!plansAll) { const seen = new Set(); rows = rows.filter(p => !seen.has(p.supplier) && seen.add(p.supplier)); }
-  const max = Math.max(...rows.map(p => p.per_month || 0), 0.01);
-  $('#plans').innerHTML = rows.map((p, i) => `<div class="prow" data-i="${d.plans.indexOf(p)}">
-      <div class="nm"><b>${p.supplier}</b> · ${p.name}${i === 0 ? '<span class="badge">Best so far</span>' : ''}
-        <div>${p.discount}% off · ${winText(p)}${p.condition ? ' · ' + p.condition : ''}</div></div>
-      <div class="track"><div class="bar" style="width:${(p.per_month || 0) / max * 100}%"></div></div>
-      <div class="val">${money(p.per_month)}<div>${p.share == null ? '' : Math.round(p.share * 100) + '% of use'}</div></div>
-    </div>`).join('');
-  $('#plans-foot').textContent = `Prices from ${d.source}. Discounts apply to the energy charge only; holidays are treated as normal days. ` +
-    'Plans cover your logged hours only, so Mac sleep or an unplugged cable leaves gaps. Edit tariffs/plans.json to update offers.';
+  const max = Math.max(...rows.map(p => p.cashback ? 0 : (p.per_month || 0)), 0.01);
+  $('#plans').innerHTML = rows.map((p, i) => {
+    const valMain = p.cashback ? `${money(p.cashback_per_month)} app` : money(p.per_month);
+    const valSub = p.cashback ? (p.fee_monthly ? `−${money(p.fee_monthly)} bill fee` : 'app credit')
+      : (p.share == null ? '' : Math.round(p.share * 100) + '% of use');
+    const barW = p.cashback ? 0 : Math.max(0, p.per_month || 0) / max * 100;
+    const badge = i === 0 && !p.cashback ? '<span class="badge">Best so far</span>' : (p.cashback ? '<span class="badge">App credit</span>' : '');
+    return `<div class="prow" data-i="${d.plans.indexOf(p)}">
+      <div class="nm"><b>${p.supplier}</b> · ${p.name}${badge}
+        <div>${p.discount}% ${p.cashback ? 'cashback' : 'off'} · ${winText(p)}${p.condition ? ' · ' + p.condition : ''}</div></div>
+      <div class="track"><div class="bar" style="width:${barW}%"></div></div>
+      <div class="val">${valMain}<div>${valSub}</div></div>
+    </div>`;
+  }).join('');
+  $('#plans-foot').textContent = `Prices from ${d.source}. Discounts apply to the energy charge only; Israeli holidays are excluded where contractually required. ` +
+    'Edit tariffs/plans.json to update offers.';
   document.querySelectorAll('.prow').forEach(r => {
     r.addEventListener('pointermove', e => {
       const p = d.plans[+r.dataset.i];
       showTip(e.clientX, e.clientY, `<b>${p.supplier} · ${p.name}</b>
         <div class="row">Window<span class="v">${winText(p)}</span></div>
         <div class="row">Your use in window<span class="v">${Math.round((p.share || 0) * 100)}%</span></div>
-        <div class="row">Effective discount<span class="v">${(p.effective || 0).toFixed(1)}%</span></div>
-        <div class="row">Saved in logged period<span class="v">${money(p.saved)}</span></div>
-        <div class="row">Per month<span class="v">${money(p.per_month)}</span></div>`);
+        ${p.cashback ? `<div class="row">App credit / month<span class="v">${money(p.cashback_per_month)}</span></div>`
+          : `<div class="row">Effective discount<span class="v">${(p.effective || 0).toFixed(1)}%</span></div>`}
+        ${p.fee_monthly ? `<div class="row">Monthly fee<span class="v">−${money(p.fee_monthly)}</span></div>` : ''}
+        <div class="row">Saved on bill (period)<span class="v">${money(p.saved)}</span></div>
+        <div class="row">Bill saving / month<span class="v">${money(p.per_month)}</span></div>`);
     });
     r.addEventListener('pointerleave', hideTip);
   });
 }
 async function loadPlans() {
   try { S.plans = await (await fetch('/api/plans?days=28')).json(); } catch { return; }
-  renderPlans();
+  if (!plansCsv) renderPlans();
 }
 $('#plans-more').addEventListener('click', () => {
   plansAll = !plansAll; try { localStorage.setItem('p1.plansAll', plansAll ? '1' : '0'); } catch {}
   renderPlans();
+});
+$('#plans-csv-btn').addEventListener('click', () => $('#plans-csv-in').click());
+$('#plans-csv-clear').addEventListener('click', () => { plansCsv = null; $('#plans-csv-in').value = ''; renderPlans(); });
+$('#plans-csv-in').addEventListener('change', async e => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  $('#plans-sub').textContent = `Importing ${file.name}…`;
+  try {
+    const res = await fetch('/api/plans/csv', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/csv' },
+      body: await file.arrayBuffer(),
+    });
+    if (!res.ok) throw new Error(await res.text() || res.statusText);
+    plansCsv = await res.json();
+    renderPlans();
+  } catch (err) {
+    $('#plans-sub').textContent = 'CSV import failed: ' + err.message;
+  }
 });
 
 new ResizeObserver(() => { renderPower(); renderHourly(); }).observe(document.querySelector('main'));
