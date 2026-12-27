@@ -171,7 +171,7 @@ th { color: var(--text-secondary); font-weight: 500; }
     <h2>Electricity price</h2>
     <div class="hint">Price per kWh including VAT. The meter counts energy on two counters: T1 (probably IEC peak) and T3 (probably off-peak).
       On the IEC flat rate or a supplier's fixed discount every kWh costs the same, so use one price for both. Only IEC time-of-use prices them differently.</div>
-    <div class="actions"><button class="btn" id="preset-flat">IEC flat rate: ₪0.6352</button><button class="btn" id="preset-tou">IEC time-of-use, this season</button></div>
+    <div class="actions"><button class="btn" id="preset-flat">IEC flat rate</button><button class="btn" id="preset-tou">IEC time-of-use, this season</button></div>
     <div class="fields">
       <label>Currency<input class="cur" id="cfg-cur" maxlength="3"></label>
       <label>T1 · peak<input id="cfg-p1" type="number" step="0.0001" min="0" inputmode="decimal"></label>
@@ -239,25 +239,21 @@ const TARIFF_VARS = ['--series-1', '--series-2', '--series-3'];
 // Meter counters 1-0:1.8.11/12/13. Peak/off-peak mapping inferred from IEC's TOU schedule (T3 active on a Saturday night); confirm with a weekday 17:00 switch.
 const TNAME = ['Peak (T1)', 'T2', 'Off-peak (T3)'];
 const tName = t => TNAME[(t || 1) - 1] || `T${t}`;
-// IEC prices incl. 18% VAT, from 1 July 2026 (₪/kWh)
-const IEC_FLAT = 0.6352;
-const IEC_TOU = { summer: [1.7223, 0.5042], winter: [1.1470, 0.4663], transition: [0.4958, 0.4578] };
-const season = (m = new Date().getMonth() + 1) => m >= 6 && m <= 9 ? 'summer' : (m === 12 || m <= 2) ? 'winter' : 'transition';
+// Official rates and effective dates come from /api/config (server.py).
 const SEASON_NAME = { summer: 'summer', winter: 'winter', transition: 'spring/autumn' };
 function planLabel() {
-  const p = S.cfg.prices, f = flatPrice();
-  if (f === IEC_FLAT) return 'IEC flat rate';
-  for (const [k, [pk, op]] of Object.entries(IEC_TOU)) if (p[0] === pk && p[2] === op) return `IEC time-of-use, ${SEASON_NAME[k]}`;
-  return f != null ? 'flat rate' : 'custom prices';
+  if (S.cfg.mode === 'flat') return 'IEC flat rate';
+  if (S.cfg.mode === 'tou') return `IEC time-of-use, ${SEASON_NAME[S.cfg.presets.season]}`;
+  return flatPrice() != null ? 'custom flat rate' : 'custom prices';
 }
 const RANGES = [600, 3600, 86400, 604800];
 const S = { range: 600, live: [], hist: {}, hourly: null, last: null, lastAt: 0,
-  cfg: { currency: '₪', prices: [0.6352, 0.6352, 0.6352], estimated: true } };
+  cfg: { currency: '₪', prices: [0, 0, 0], estimated: true, mode: 'custom', presets: null } };
 const money = v => v == null || isNaN(v) ? '—' : S.cfg.currency + (Math.abs(v) < 10 ? v.toFixed(2) : v.toFixed(1));
 const flatPrice = () => S.cfg.prices.every(p => p === S.cfg.prices[0]) ? S.cfg.prices[0] : null;
-const priceFor = tariff => S.cfg.prices[(tariff || 1) - 1] ?? S.cfg.prices[0];
-const costRow = w => { const p = S.last ? priceFor(S.last.tariff) : flatPrice();
-  return p == null ? '' : `<div class="row">Cost<span class="v">${money(w / 1000 * p)}/h</span></div>`; };
+const priceFor = tariff => S.cfg.presets ? (S.cfg.prices[(tariff || 1) - 1] ?? S.cfg.prices[0]) : null;
+const costRow = w => { if (!S.cfg.presets) return ''; const p = S.last ? priceFor(S.last.tariff) : flatPrice();
+  return p == null ? '' : `<div class="row">Cost at current rate<span class="v">${money(w / 1000 * p)}/h</span></div>`; };
 try { const r = +localStorage.getItem('p1.range'); if (RANGES.includes(r)) S.range = r; } catch {}
 
 // ---------- formatting
@@ -412,9 +408,9 @@ function renderHourly() {
   });
   renderTable(hours, totals);
 }
-const hourCost = hv => hv.reduce((s, v, k) => s + v * S.cfg.prices[k], 0);
+const hourCost = hv => S.hourly?.prices ? hv.reduce((s, v, k) => s + v * S.hourly.prices[k], 0) : null;
 function renderTable(hours, totals) {
-  const sum = totals.reduce((a, b) => a + b, 0), cost = hours.reduce((s, h) => s + hourCost(h), 0);
+  const sum = totals.reduce((a, b) => a + b, 0), cost = S.hourly?.prices ? hours.reduce((s, h) => s + hourCost(h), 0) : null;
   $('#hour-table').innerHTML = `<table><thead><tr><th>Hour</th><th>Peak (T1)</th><th>T2</th><th>Off-peak (T3)</th><th>Total kWh</th><th>Cost</th></tr></thead><tbody>` +
     hours.map((h, i) => totals[i] ? `<tr><td>${String(i).padStart(2, '0')}:00</td>${h.map(v => `<td>${v.toFixed(3)}</td>`).join('')}<td>${totals[i].toFixed(3)}</td><td>${money(hourCost(h))}</td></tr>` : '').join('') +
     (sum ? `<tr><th>Total</th><td></td><td></td><td></td><th>${sum.toFixed(3)}</th><th>${money(cost)}</th></tr>` : '') +
@@ -439,7 +435,7 @@ function renderHero() {
     three ? per('a', 1, 'A') : r.a != null && `${r.a.toFixed(1)} A`,
     r.tariff != null && `Counter: ${tName(r.tariff)}`].filter(Boolean).join(' · ');
   const price = priceFor(r.tariff);
-  $('#cost-hour').textContent = exporting ? '—' : money((r.p_in || 0) / 1000 * price);
+  $('#cost-hour').textContent = exporting || price == null ? '—' : money((r.p_in || 0) / 1000 * price);
   $('#cost-hour-sub').textContent = `per hour${flatPrice() == null ? ` · ${S.cfg.currency}${price}/kWh, now ${tName(r.tariff)}` : ''}`;
 }
 function renderMeter(r) {
@@ -460,14 +456,17 @@ function renderTiles() {
     $('#t-total-sub').textContent = r.exp_total > 0 ? `${fmtKwh(r.exp_total)} kWh exported` : 'Imported from the grid';
     if (r.logging === false) return renderMeter(r);
   }
-  if (r && d && d.first) {
+  if (r && d && d.first && r.ts >= d.start && r.ts < d.end) {
     $('#t-today').innerHTML = `${fmtKwh(Math.max(0, r.imp_total - d.first.total))}<small>kWh</small>`;
     $('#t-today-sub').textContent = d.first.ts - d.start > 120 ? `Since ${hhmm(d.first.ts)}, when logging started` : 'Since midnight';
   }
-  if (r && d && d.first && d.first.regs) {
-    const c = r.imp.reduce((s, v, k) => s + Math.max(0, (v || 0) - (d.first.regs[k] || 0)) * S.cfg.prices[k], 0);
+  if (r && d && d.first && d.first.regs && d.prices && r.ts >= d.start && r.ts < d.end) {
+    const c = r.imp.reduce((s, v, k) => s + Math.max(0, (v || 0) - (d.first.regs[k] || 0)) * d.prices[k], 0);
     $('#t-cost').textContent = money(c);
-    $('#t-cost-sub').textContent = S.cfg.estimated ? 'Estimated price. Set yours above.' : `Energy only, at ${planLabel()}. Fixed charges not included.`;
+    $('#t-cost-sub').textContent = S.cfg.estimated ? 'IEC estimate; energy only. Set your price above.' : `Energy only, at ${planLabel()}. Fixed charges not included.`;
+  } else {
+    $('#t-cost').textContent = '—';
+    $('#t-cost-sub').textContent = 'Waiting for today’s readings and prices';
   }
   if (d && d.peak) {
     let w = d.peak.w, t = d.peak.ts;
@@ -507,16 +506,21 @@ $('#tbl-toggle').addEventListener('click', () => {
 });
 // ---------- price settings
 function renderRateBtn() {
+  if (!S.cfg.presets) return;
+  $('#preset-flat').textContent = `IEC flat rate: ₪${S.cfg.presets.flat[0]}`;
   const f = flatPrice();
   $('#rate-btn').textContent = `Price: ${f != null ? `${S.cfg.currency}${f}/kWh` : `${S.cfg.currency}${S.cfg.prices[0]} peak / ${S.cfg.currency}${S.cfg.prices[2]} off-peak`} · ${S.cfg.estimated ? 'estimate' : planLabel()}`;
 }
 async function loadConfig() {
   try { S.cfg = await (await fetch('/api/config')).json(); } catch {}
-  renderRateBtn();
+  renderRateBtn(); renderHero(); renderTiles();
 }
+let priceMode = "custom";
 function openPanel(open) {
+  if (open && !S.cfg.presets) return;
   $('#rate-panel').hidden = !open; $('#rate-btn').setAttribute('aria-expanded', open);
   if (open) {
+    priceMode = S.cfg.mode;
     $('#cfg-cur').value = S.cfg.currency;
     S.cfg.prices.forEach((p, i) => { $('#cfg-p' + (i + 1)).value = p; });
     $('#cfg-msg').textContent = ''; $('#cfg-p1').focus();
@@ -524,23 +528,32 @@ function openPanel(open) {
 }
 $('#rate-btn').addEventListener('click', () => openPanel($('#rate-panel').hidden));
 const setFields = ps => ps.forEach((p, i) => { $('#cfg-p' + (i + 1)).value = p; });
-$('#preset-flat').addEventListener('click', () => { setFields([IEC_FLAT, IEC_FLAT, IEC_FLAT]); $('#cfg-msg').textContent = 'IEC flat home rate, incl. VAT. Press Save.'; });
-$('#preset-tou').addEventListener('click', () => {
-  const s = season(), [pk, op] = IEC_TOU[s];
-  setFields([pk, op, op]);
-  $('#cfg-msg').textContent = `IEC time-of-use, ${SEASON_NAME[s]}: peak ₪${pk}, off-peak ₪${op}. Seasonal prices change on 1 Dec, 1 Mar, 1 Jun and 1 Oct. Press Save.`;
+$('#preset-flat').addEventListener('click', () => {
+  if (!S.cfg.presets) return;
+  setFields(S.cfg.presets.flat);
+  priceMode = 'flat'; $('#cfg-cur').value = '₪';
+  $('#cfg-msg').textContent = 'IEC flat home rate, incl. VAT. Follows official tariff changes. Press Save.';
 });
+$('#preset-tou').addEventListener('click', () => {
+  if (!S.cfg.presets) return;
+  const { season, tou } = S.cfg.presets;
+  setFields(tou); priceMode = 'tou'; $('#cfg-cur').value = '₪';
+  $('#cfg-msg').textContent = `IEC time-of-use, ${SEASON_NAME[season]}: peak ₪${tou[0]}, off-peak ₪${tou[2]}. Follows seasonal tariff changes. Press Save.`;
+});
+for (const id of ['cfg-p1', 'cfg-p2', 'cfg-p3', 'cfg-cur']) {
+  $('#' + id).addEventListener('input', () => { priceMode = 'custom'; });
+}
 $('#cfg-cancel').addEventListener('click', () => openPanel(false));
 $('#cfg-save').addEventListener('click', async () => {
   const prices = [1, 2, 3].map(i => parseFloat($('#cfg-p' + i).value));
   if (prices.some(p => !(p >= 0 && p < 100))) { $('#cfg-msg').textContent = 'Enter a price between 0 and 100 for each counter.'; return; }
   try {
     const res = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ currency: $('#cfg-cur').value.trim() || '₪', prices }) });
+      body: JSON.stringify({ currency: $('#cfg-cur').value.trim() || '₪', prices, mode: priceMode }) });
     if (!res.ok) throw new Error(await res.text());
     S.cfg = await res.json();
   } catch (e) { $('#cfg-msg').textContent = 'Could not save: ' + e.message; return; }
-  renderRateBtn(); renderHero(); renderTiles(); renderHourly(); renderPower(); loadPlans(); openPanel(false);
+  renderRateBtn(); renderHero(); loadHourly(); renderPower(); loadPlans(); openPanel(false);
 });
 
 // ---------- supplier plans
@@ -568,8 +581,14 @@ function renderPlans() {
   if (!d.covered_s) { $('#plans-sub').textContent = 'No usage logged yet. Plug the cable in and let it run, or import an IEC CSV.'; $('#plans').innerHTML = ''; return; }
   const srcNote = isCsv ? `IEC CSV (${d.days_total || 0} days)` : 'last 28 days';
   $('#plans-sub').textContent = `Based on ${fmtDur(d.covered_s)} of ${isCsv ? 'imported' : 'logged'} use (${d.kwh.toFixed(1)} kWh, ${srcNote}), projected to a month.` +
-    (d.covered_s >= 86400 ? ` At your price that is about ${money(d.cost_per_month)} a month of energy.` : '');
+    (d.covered_s >= 86400 ? ` At the ${d.price_basis || 'chosen'} rate on ${d.pricing_as_of || 'today'}, that is about ${money(d.cost_per_month)} a month of energy (not a historical bill).` : '');
   const notices = [];
+  if (d.historical_cost != null) {
+    notices.push(`Energy at the IEC rates in force during this usage: ${money(d.historical_cost)} (estimate, excludes fixed charges; assumes the selected IEC tariff throughout).`);
+  }
+  if (isCsv && d.price_basis === 'flat IEC') notices.push('CSV has no tariff-register split: uses the IEC flat-rate baseline, not TOU.');
+  if (isCsv && d.price_basis === 'custom T3') notices.push('CSV has no tariff-register split: uses your configured T3 price for all usage.');
+  if (isCsv && d.pricing_as_of !== S.cfg.as_of) notices.push('Reimport this CSV to compare using today’s rate.');
   if (d.covered_s < 7 * 86400 || d.days_seen < 7) {
     notices.push(`Early estimate: needs at least a full week of data, including Friday and Saturday, before the ranking means much. ${d.days_seen} of 7 weekdays seen so far.`);
   }
@@ -641,18 +660,18 @@ $('#plans-csv-in').addEventListener('change', async e => {
 new ResizeObserver(() => { renderPower(); renderHourly(); }).observe(document.querySelector('main'));
 
 (async () => {
+  await loadConfig();
   try {
     const d = await (await fetch('/api/recent')).json();
     S.live = d.points;
     if (d.latest) { S.last = d.latest; S.lastAt = d.latest.ts * 1000; renderHero(); }
   } catch {}
-  await loadConfig();
   setRange(S.range);
   loadHourly();
   loadPlans();
   setInterval(loadPlans, 300000);
   new EventSource('/api/stream').onmessage = e => onRec(JSON.parse(e.data));
-  setInterval(loadHourly, 60000);
+  setInterval(async () => { await loadConfig(); await loadHourly(); if (plansCsv) renderPlans(); }, 60000);
   setInterval(() => { if (S.range !== 600) loadHist(S.range); }, 30000);
 })();
 </script>

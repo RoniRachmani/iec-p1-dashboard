@@ -145,10 +145,10 @@ To report a vulnerability, use GitHub's [private vulnerability reporting](https:
 
 ## Prices and plans
 
-- **Prices:** set per tariff counter with the **Price** button. They are saved to `config.json`. The button offers presets for the IEC flat rate and this season's IEC time-of-use prices.
+- **Prices:** set per tariff counter with the **Price** button. They are saved to `config.json`. The IEC flat and time-of-use presets automatically follow official effective dates and seasons in Israel. Previously saved numeric prices remain custom; select the IEC preset and Save to opt into automatic updates.
 - **Cost covers electricity used only.** IEC's fixed monthly charge and the capacity charge are not included.
 - The supplier comparison card reads [`tariffs/plans.json`](tariffs/plans.json). Changes take effect without a restart.
-- **Dates:** IEC prices are from 1 July 2026 and supplier plans from Oct–Dec 2026. Check current rates.
+- **Dates:** IEC energy tariffs from 1 July 2026 and 1 January 2027 are included. Supplier comparisons reprice measured usage at the current rates, while the historical energy estimate uses rates in force at the time (where the tariff is known). CSV imports use the flat IEC baseline or your custom T3 price, since they lack per-register consumption. Supplier offers remain the Oct–Dec 2026 snapshot. Check current rates.
 
 ## API
 

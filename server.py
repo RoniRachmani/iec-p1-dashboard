@@ -29,6 +29,7 @@ from collections import deque
 from datetime import date, datetime, time as dtime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
@@ -89,7 +90,7 @@ def in_window(sunday_day, hour, plan, day=None):
     return (hour >= a and sunday_day in days) or (hour < b and (sunday_day - 1) % 7 in days)
 
 
-def evaluate_plans(rows, prices):
+def evaluate_plans(rows, prices, historical_prices=None):
     """Evaluate all plans in PLANS_FILE against hourly rows:
     each row is (hour_ts, day_iso, dow, hour, d1, d2, d3, secs)."""
     try:
@@ -98,7 +99,8 @@ def evaluate_plans(rows, prices):
     except (OSError, ValueError) as err:
         return {"error": f"tariffs/plans.json: {err}"}
     plans = spec["plans"]
-    covered = kwh = cost = 0.0
+    covered = kwh = cost = historical_cost = 0.0
+    historical_known = historical_prices is not None
     in_cost = [0.0] * len(plans)
     in_kwh = [0.0] * len(plans)
     first = last = None
@@ -108,6 +110,12 @@ def evaluate_plans(rows, prices):
         d = (d1, d2, d3)
         e, c = sum(d), sum(d[k] * prices[k] for k in range(3))
         covered += secs; kwh += e; cost += c
+        if historical_known:
+            hp = historical_prices(hts)
+            if hp is None:
+                historical_known = False
+            else:
+                historical_cost += sum(d[k] * hp[k] for k in range(3))
         first = first or hts; last = hts
         dow_seen.add(sd)
         if day:
@@ -153,6 +161,7 @@ def evaluate_plans(rows, prices):
         "covered_s": covered, "first": first, "last": last,
         "days_seen": len(dow_seen), "days_total": len(days_seen_dates),
         "kwh": kwh, "cost": cost,
+        "historical_cost": historical_cost if historical_known and covered else None,
         "cost_per_month": cost_per_month,
         "plans": out,
     }
@@ -664,14 +673,14 @@ class Store:
             "tariff_secs": {str(k): v for k, v in ((1, t1), (2, t2), (3, t3)) if v},
         }
 
-    def plans(self, prices, days):
+    def plans(self, prices, days, historical_prices=None):
         con = self.connect()
         rows = con.execute(
             "SELECT hour_ts, day, dow, hour, d1, d2, d3, secs FROM hours WHERE hour_ts >= ? AND secs > 0 "
             "ORDER BY hour_ts", (time.time() - days * 86400,)).fetchall()
         con.close()
         # Plan windows start and end on whole hours, so hourly sums are exact.
-        return evaluate_plans(rows, prices)
+        return evaluate_plans(rows, prices, historical_prices)
 
     def hourly(self, day: date):
         """kWh per local hour label (0-23) for one local day. A day can have 23 or 25 hours:
@@ -695,7 +704,7 @@ class Store:
             if p_max is not None and (peak is None or p_max > peak["w"]):
                 peak = {"ts": p_max_ts, "w": p_max}
         return {
-            "start": start,
+            "start": start, "end": end,
             "hours": hours,
             "first": {"ts": first[0], "total": round(sum(x or 0 for x in first[1:4]), 3),
                       "regs": [x or 0 for x in first[1:4]]} if first else None,
@@ -872,34 +881,108 @@ def reader(port, hub, store):
 
 
 # ---------------------------------------------------------------- price config
-DEFAULT_CFG = {"currency": "\u20aa", "prices": [0.6352, 0.6352, 0.6352], "estimated": True}  # IEC flat rate incl. VAT, 1 Jul 2026
+# Effective-dated household flat and low-voltage IEC TOU energy rates, incl. 18% VAT.
+# July 2026: docs/reference/tariffs/iec-electricity-tariffs-2026-07.pdf.
+# January 2027: Electricity Authority Annex 1 tables 5.2-1 and 5.3-1.
+# https://www.gov.il/BlobFolder/generalpage/idkun_medadim/he/Files_nisp_1_idkun_tar_01.2027.pdf
+IL_TZ = ZoneInfo("Asia/Jerusalem")
+IEC_RATES = (
+    (date(2026, 7, 1), 0.6352, {
+        "summer": (1.7223, 0.5042), "winter": (1.1470, 0.4663),
+        "transition": (0.4958, 0.4578),
+    }),
+    (date(2027, 1, 1), 0.6464, {
+        "summer": (1.7397, 0.5157), "winter": (1.1628, 0.4759),
+        "transition": (0.5076, 0.4668),
+    }),
+)
+
+
+def israel_day(ts=None):
+    return datetime.fromtimestamp(time.time() if ts is None else ts, IL_TZ).date()
+
+
+def iec_season(day):
+    return "summer" if 6 <= day.month <= 9 else "winter" if day.month in (12, 1, 2) else "transition"
+
+
+def iec_presets(day):
+    for effective, flat, tou in reversed(IEC_RATES):
+        if day >= effective:
+            season = iec_season(day)
+            pk, op = tou[season]
+            return {"effective": effective.isoformat(), "season": season,
+                    "flat": [flat] * 3, "tou": [pk, op, op]}
+    return None
+
+
+def config_prices(cfg, day):
+    """Prices for a given day; custom prices remain the user’s estimate."""
+    preset = iec_presets(day)
+    if cfg["mode"] in ("flat", "tou"):
+        return preset[cfg["mode"]] if preset else None
+    return cfg["prices"]
+
+
+def plan_prices(cfg, csv=False):
+    # Supplier projections intentionally reprice observed consumption at today's rate.
+    # CSVs do not provide T1/T3, so use the flat IEC baseline, or the saved custom T3.
+    prices = cfg["prices"]
+    if csv:
+        flat = cfg["presets"]["flat"][0] if cfg["mode"] in ("flat", "tou") else prices[2]
+        prices = [flat] * 3
+    mode = "flat" if csv and cfg["mode"] in ("flat", "tou") else cfg["mode"]
+    historical = None
+    if mode in ("flat", "tou"):
+        historical = lambda ts: config_prices({"mode": mode}, israel_day(ts))
+        if csv:
+            # CSV timestamps are interpreted in the machine's local time by the importer.
+            # Their dates are Israeli meter dates; resolve them using that local calendar.
+            historical = lambda ts: config_prices({"mode": mode}, datetime.fromtimestamp(ts).date())
+    return prices, historical
 
 
 class Config:
     def __init__(self, path):
         self.path, self.lock = path, threading.Lock()
 
-    def get(self):
+    def get(self, day=None):
+        day = day or israel_day()
+        presets = iec_presets(day) or iec_presets(IEC_RATES[0][0])
         try:
             with open(self.path) as fh:
-                c = json.load(fh)
-            return {**DEFAULT_CFG, **c}
+                saved = json.load(fh)
         except (OSError, ValueError):
-            return dict(DEFAULT_CFG)
+            saved = {}
+        # Legacy explicitly saved prices are custom, even when numerically equal to
+        # an old preset; never silently overwrite a user's supplier rate.
+        mode = saved.get("mode", "custom" if "prices" in saved else "flat")
+        cfg = {"currency": saved.get("currency", "₪"), "mode": mode,
+               "estimated": saved.get("estimated", "prices" not in saved),
+               "as_of": day.isoformat(), "presets": presets}
+        cfg["prices"] = saved.get("prices", presets["flat"]) if mode == "custom" else presets[mode]
+        return cfg
 
     def set(self, data):
         prices = data.get("prices")
-        cur = str(data.get("currency", "\u20aa")).strip()[:3] or "\u20aa"
+        cur = str(data.get("currency", "₪")).strip()[:3] or "₪"
+        mode = data.get("mode", "custom")
+        if mode not in ("flat", "tou", "custom"):
+            raise ValueError("mode must be flat, tou or custom")
         if (not isinstance(prices, list) or len(prices) != 3 or
                 not all(isinstance(p, (int, float)) and 0 <= p < 100 for p in prices)):
             raise ValueError("prices must be three numbers between 0 and 100")
-        cfg = {"currency": cur, "prices": [round(float(p), 4) for p in prices], "estimated": False}
+        cfg = {"currency": cur, "mode": mode, "estimated": False}
+        if mode == "custom":
+            cfg["prices"] = [round(float(p), 4) for p in prices]
+        else:
+            cfg["currency"] = "₪"
         with self.lock:
             tmp = self.path + ".tmp"
             with open(tmp, "w") as fh:
                 json.dump(cfg, fh, ensure_ascii=False, indent=2)
             os.replace(tmp, self.path)
-        return cfg
+        return self.get()
 
 
 # ---------------------------------------------------------------- http
@@ -962,10 +1045,10 @@ def make_handler(hub, store, config, allow_hosts=()):
                     if n <= 0 or n > 10 * 1024 * 1024:
                         raise ValueError("CSV must be between 1 byte and 10 MB")
                     rows, solar = parse_iec_csv(self.rfile.read(n))
-                    prices = config.get()["prices"]
-                    # IEC CSVs don't split by register; use the configured T3/flat rate.
-                    flat = prices[2] if len(prices) >= 3 else DEFAULT_CFG["prices"][0]
-                    res = evaluate_plans(rows, [flat, flat, flat])
+                    cfg = config.get()
+                    prices, historical = plan_prices(cfg, csv=True)
+                    res = evaluate_plans(rows, prices, historical)
+                    res.update(pricing_as_of=cfg["as_of"], price_basis="flat IEC" if cfg["mode"] != "custom" else "custom T3")
                     res["source_mode"] = "csv"
                     res["solar"] = solar
                     self.send_json(res)
@@ -1032,10 +1115,17 @@ def make_handler(hub, store, config, allow_hosts=()):
                 self.send_json(store.history(secs))
             elif u.path == "/api/plans":
                 days = min(max(float(q.get("days", ["28"])[0]), 1), 366)
-                self.send_json(store.plans(config.get()["prices"], days))
+                cfg = config.get()
+                prices, historical = plan_prices(cfg)
+                result = store.plans(prices, days, historical)
+                result.update(pricing_as_of=cfg["as_of"], price_basis=cfg["mode"])
+                self.send_json(result)
             elif u.path == "/api/hourly":
                 d = q.get("date", [None])[0]
-                self.send_json(store.hourly(date.fromisoformat(d) if d else date.today()))
+                day = date.fromisoformat(d) if d else date.today()
+                result = store.hourly(day)
+                result["prices"] = config_prices(config.get(), day)
+                self.send_json(result)
             elif u.path == "/api/stream":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

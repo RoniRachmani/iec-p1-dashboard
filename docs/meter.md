@@ -161,7 +161,7 @@ Stats, the plan comparison and the hourly chart read only these, about 8,800 row
 
 Source: [IEC English tariff sheet](reference/tariffs/iec-electricity-tariffs-2026-07.pdf) (tariff update 1726).
 
-**Flat residential rate:** 63.52 ag/kWh (₪0.6352). The dashboard is set to ₪0.6352 for all three registers.
+**Flat residential rate:** 63.52 ag/kWh (₪0.6352). This applies from July 1 through December 31, 2026.
 
 **Fixed charges (bi-monthly low-voltage, prorated by days in billing period):**
 - Distribution + supply: ₪11.76 + ₪18.41 = **₪30.17/month** (flat single-phase), ₪13.64 + ₪18.33 = **₪31.97/month** (flat three-phase), or ₪37.88 + ₪18.33 = **₪56.21/month** (TOU).
@@ -190,6 +190,20 @@ Holidays count as Saturday and their eves as Friday.
 - The savings are projected to a month.
 - Night windows (23–07) belong to the night they start on (Sun–Thu).
 - Edit `tariffs/plans.json` when offers change. No restart is needed.
+
+
+### January 2027 tariff update (effective 1 January Israel time)
+
+Source: [Electricity Authority Annex 1](https://www.gov.il/BlobFolder/generalpage/idkun_medadim/he/Files_nisp_1_idkun_tar_01.2027.pdf), tables 5.2-1 (low-voltage general IEC consumers) and 5.3-1 (household flat tariff). The numbers below are energy only, including 18% VAT, rounded to four decimal places in ₪/kWh.
+
+| Tariff | Peak | Off-peak |
+|---|---:|---:|
+| Flat | 0.6464 | 0.6464 |
+| Summer | 1.7397 | 0.5157 |
+| Winter | 1.1628 | 0.4759 |
+| Spring/Autumn | 0.5076 | 0.4668 |
+
+The default and explicitly saved IEC presets follow the effective date automatically; the TOU preset also follows the season. Legacy saved numeric prices are kept unchanged as custom rates. The cost estimate excludes fixed service and capacity charges (the July fixed-charge figures above are historical). Supplier comparisons apply today's rate to measured usage for a prospective comparison; the separate historical IEC energy estimate uses the applicable dated tariff and does not claim to reproduce a bill or actual supplier contract. CSVs lack tariff-register splits and use the flat baseline (or custom T3). No historical IEC rates are assumed before July 2026.
 
 ## 9. Official documentation and what it tells us
 

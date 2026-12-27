@@ -417,6 +417,70 @@ class MeterIdentity(unittest.TestCase):
         st.close()
 
 
+class IecTariffs(unittest.TestCase):
+    def test_israel_midnight_boundary(self):
+        from datetime import datetime, timezone
+        before = datetime(2026, 12, 31, 21, 59, 59, tzinfo=timezone.utc).timestamp()
+        after = before + 1
+        self.assertEqual(server.iec_presets(server.israel_day(before))["flat"], [0.6352] * 3)
+        self.assertEqual(server.iec_presets(server.israel_day(after))["flat"], [0.6464] * 3)
+
+    def test_new_tou_by_season(self):
+        for day, expected in [
+            (server.date(2027, 1, 1), [1.1628, 0.4759, 0.4759]),
+            (server.date(2027, 3, 1), [0.5076, 0.4668, 0.4668]),
+            (server.date(2027, 6, 1), [1.7397, 0.5157, 0.5157]),
+            (server.date(2027, 10, 1), [0.5076, 0.4668, 0.4668]),
+        ]:
+            self.assertEqual(server.iec_presets(day)["tou"], expected)
+
+    def test_custom_legacy_prices_preserved_and_presets_roll_over(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "config.json")
+            cfg = Config(path)
+            dec, jan = server.date(2026, 12, 31), server.date(2027, 1, 1)
+            self.assertEqual(cfg.get(dec)["prices"], [0.6352] * 3)
+            self.assertEqual(cfg.get(jan)["prices"], [0.6464] * 3)
+            with open(path, "w") as f:
+                json.dump({"currency": "₪", "prices": [0.6352] * 3, "estimated": False}, f)
+            self.assertEqual(cfg.get(jan)["mode"], "custom")
+            self.assertEqual(cfg.get(jan)["prices"], [0.6352] * 3)
+            cfg.set({"currency": "₪", "prices": [0.6352] * 3, "mode": "flat"})
+            self.assertEqual(cfg.get(jan)["prices"], [0.6464] * 3)
+            cfg.set({"prices": [1.1470, 0.4663, 0.4663], "mode": "tou"})
+            self.assertEqual(cfg.get(jan)["prices"], [1.1628, 0.4759, 0.4759])
+            cfg.set({"prices": [0.7, 0.6, 0.5]})
+            self.assertEqual(cfg.get(jan)["prices"], [0.7, 0.6, 0.5])
+
+    def test_historical_vs_prospective(self):
+        from datetime import datetime, timezone
+        boundary = datetime(2026, 12, 31, 22, tzinfo=timezone.utc).timestamp()
+        rows = [
+            (boundary - 3600, "2026-12-31", 4, 23, 0, 0, 1, 3600),
+            (boundary, "2027-01-01", 5, 0, 0, 0, 1, 3600),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(os.path.join(tmp, "config.json")).get(server.date(2027, 1, 1))
+        prices, historic = server.plan_prices(cfg)
+        result = server.evaluate_plans(rows, prices, historic)
+        self.assertAlmostEqual(result["historical_cost"], 1.2816)
+        self.assertAlmostEqual(result["cost"], 1.2928)
+        self.assertIsNone(server.config_prices(cfg, server.date(2026, 6, 30)))
+        self.assertIsNone(server.evaluate_plans(rows, prices)["historical_cost"])
+
+    def test_csv_uses_flat_baseline_not_tou_off_peak(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(os.path.join(tmp, "config.json"))
+            cfg.set({"prices": [1.1470, 0.4663, 0.4663], "mode": "tou"})
+            prices, historic = server.plan_prices(cfg.get(server.date(2027, 1, 1)), csv=True)
+            self.assertEqual(prices, [0.6464] * 3)
+            self.assertIsNotNone(historic)
+            cfg.set({"prices": [0.7, 0.6, 0.5]})
+            prices, historic = server.plan_prices(cfg.get(server.date(2027, 1, 1)), csv=True)
+            self.assertEqual(prices, [0.5] * 3)
+            self.assertIsNone(historic)
+
+
 class Http(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -472,6 +536,24 @@ class Http(unittest.TestCase):
         d = json.loads(body)
         self.assertIn("age", d)
         self.assertEqual(d["errors"], 0)
+
+    def test_hourly_endpoint_returns_effective_prices(self):
+        # A fresh automatic config is needed because other HTTP tests may save custom rates.
+        path = os.path.join(self.tmp.name, "config.json")
+        previous = None
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                previous = f.read()
+            os.remove(path)
+        try:
+            for day, price in [("2026-12-31", 0.6352), ("2027-01-01", 0.6464)]:
+                code, body = self.status("/api/hourly?date=" + day)
+                self.assertEqual(code, 200)
+                self.assertEqual(json.loads(body)["prices"], [price] * 3)
+        finally:
+            if previous is not None:
+                with open(path, "wb") as f:
+                    f.write(previous)
 
     def test_post_plans_csv(self):
         sample = (
